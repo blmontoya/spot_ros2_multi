@@ -80,7 +80,7 @@ class SpotSyncTracking(Node):
 
         for spot_name in spot_names:
             # Create publisher for navigate_to_pose
-            pub = self.create_publisher(PoseStamped, f"/{spot_name}/navigate_to_pose", 1)
+            pub = self.create_publisher(PoseStamped, f"/{spot_name}/navigate_to_pose_no_obstacle", 1)
             self.navigate_publishers[spot_name] = pub
 
             # Create service client for stop
@@ -106,7 +106,7 @@ class SpotSyncTracking(Node):
 
         # Parameters for trajectory generation
         self.trajectory_duration = 0.5  # seconds - how far ahead to plan
-        self.max_linear_speed = 0.5 # m/s
+        self.linear_speed_scale = 1.0  # scale factor for linear speed
         self.max_angular_speed = 0.15  # rad/s
         self.stop_traj_timeout = 0.5  # seconds - stop if no cmd_vel received
         self.reset_pivot_timeout = 5  # seconds - reset pivot if no cmd_vel received
@@ -282,7 +282,7 @@ class SpotSyncTracking(Node):
 
         # compute new location of the pivot after trajectory_duration
         dt = self.trajectory_duration
-        new_pivot = robot_pivot + map_linear_vel * dt
+        new_pivot = robot_pivot + map_linear_vel * dt * self.linear_speed_scale
         rot_mat = np.eye(4)
         # rotate the pivot around the z axis
         if abs(angular_speed) > 0.001:

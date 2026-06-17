@@ -78,5 +78,13 @@ install(PROGRAMS
   scripts/gripper_angle_translator.py
   DESTINATION lib/${PROJECT_NAME}
 )
+install(PROGRAMS
+  scripts/navigate_to_map_pose.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(PROGRAMS
+  scripts/check_lidar.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 ament_package()

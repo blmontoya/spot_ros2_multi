@@ -64,13 +64,15 @@ def generate_launch_description():
         output='screen'
     )
 
-    # Function to create gripper translator nodes for each spot
+    # Function to create gripper translator nodes and navigate_to_map_pose nodes for each spot
     def launch_setup(context, *args, **kwargs):
         spot_names_str = context.launch_configurations['spot_names']
         spot_names = json.loads(spot_names_str)
         update_rate = LaunchConfiguration('update_rate')
 
-        translator_nodes = []
+        nodes = []
+
+        # Create gripper translator nodes for each spot
         for spot_name in spot_names:
             translator_node = Node(
                 package='spot_multi',
@@ -82,9 +84,23 @@ def generate_launch_description():
                     'update_rate': update_rate,
                 }]
             )
-            translator_nodes.append(translator_node)
+            nodes.append(translator_node)
 
-        return translator_nodes
+        # Create navigate_to_map_pose nodes for each spot
+        for spot_name in spot_names:
+            navigate_node = Node(
+                package='spot_multi',
+                executable='navigate_to_map_pose.py',
+                name=f'navigate_to_map_pose_{spot_name}',
+                output='screen',
+                parameters=[{
+                    'robot_namespace': spot_name,
+                    'tf_timeout': 2.0,
+                }]
+            )
+            nodes.append(navigate_node)
+
+        return nodes
 
     return LaunchDescription([
         spot_names_arg,

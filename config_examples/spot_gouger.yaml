@@ -28,7 +28,7 @@
     spot_name: "gouger"
 
     cmd_duration: 0.25
-    arm_cmd_duration: 1.0
+    arm_cmd_duration: 0.2
     rgb_cameras: True
     initialize_spot_cam: False
 
