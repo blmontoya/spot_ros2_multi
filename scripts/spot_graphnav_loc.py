@@ -41,23 +41,50 @@ class SpotGraphNavLocalization(Node):
             self.get_logger().info(f'/{spot}/graph_nav_set_localization service available.')
 
         # publish graph nav map
+        MAX_ATTEMPTS = 5
+        RETRY_DELAY_SEC = 2.0
+
+        def call_with_retry(client, request, description):
+            # The driver's spot_wrapper can still be connecting to the physical robot
+            # when this node starts, in which case the service returns a fast
+            # response with success=False (not a timeout) -- retry on that instead
+            # of silently treating "got a response" as "succeeded".
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                future = client.call_async(request)
+                rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
+                result = future.result()
+                if result is not None and result.success:
+                    return result
+                reason = result.message if result is not None else "no response (timed out)"
+                self.get_logger().warn(
+                    f"{description} failed (attempt {attempt}/{MAX_ATTEMPTS}): {reason}"
+                )
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(RETRY_DELAY_SEC)
+            return None
+
         for i, spot in enumerate(spots):
             try:
                 print(f'Uploading graph nav map and setting localization for {spot}...')
-                upload_future = self.upload_graph_clients[i].call_async(GraphNavUploadGraph.Request(upload_filepath=self.graph_path))
-                rclpy.spin_until_future_complete(self, upload_future, timeout_sec=10.0)
-                if upload_future.result() is not None:
-                    print("Graph nav map uploaded.")
-                else:
-                    self.get_logger().error(f'Failed to upload graph for {spot}')
+                upload_result = call_with_retry(
+                    self.upload_graph_clients[i],
+                    GraphNavUploadGraph.Request(upload_filepath=self.graph_path),
+                    f'Upload graph for {spot}',
+                )
+                if upload_result is None:
+                    self.get_logger().error(f'Failed to upload graph for {spot} after {MAX_ATTEMPTS} attempts')
                     continue
+                print("Graph nav map uploaded.")
 
-                loc_future = self.set_localization_clients[i].call_async(GraphNavSetLocalization.Request(method="fiducial", waypoint_id=""))
-                rclpy.spin_until_future_complete(self, loc_future, timeout_sec=10.0)
-                if loc_future.result() is not None:
-                    self.get_logger().info(f'Localization set successfully for {spot}')
-                else:
-                    self.get_logger().error(f'Failed to set localization for {spot}')
+                loc_result = call_with_retry(
+                    self.set_localization_clients[i],
+                    GraphNavSetLocalization.Request(method="fiducial", waypoint_id=""),
+                    f'Set localization for {spot}',
+                )
+                if loc_result is None:
+                    self.get_logger().error(f'Failed to set localization for {spot} after {MAX_ATTEMPTS} attempts')
+                    continue
+                self.get_logger().info(f'Localization set successfully for {spot}')
                 print(f'Graph nav map uploaded and localization set for {spot}.')
             except Exception as e:
                 print(f'Error occurred while uploading graph nav map or setting localization for {spot}: {e}')
@@ -68,6 +95,7 @@ class SpotGraphNavLocalization(Node):
             self.robot_tf_publishers[spot] = self.create_publisher(TransformStamped, f'/{spot}/localization_pose_adjusted', 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.tf_broadcaster = TransformBroadcaster(self)
         self.icp_alignment_offset = defaultdict(lambda: np.eye(4))
         self.icp_alignment_listener = self.create_subscription(TransformStamped, "/multi_spot/pc2_realign_tf", self.realignment_cb, 10)
         # sleep for a while to wait for the tf listener to be ready
@@ -112,16 +140,25 @@ class SpotGraphNavLocalization(Node):
         return t
     
     def publish_transform(self):
+        # Broadcast the single map -> graph_nav_map correction edge. graph_nav_map is
+        # already a shared root (both robots' drivers publish graph_nav_map -> {spot}/body
+        # from the same uploaded map), so 'map' only needs to attach once, above that root,
+        # rather than per-robot -- attaching per-robot to 'body' or 'vision' would give
+        # those frames two independent parents and split the tf tree.
+        map_T_graph_nav_map = self.icp_alignment_offset[self.pivot_spot]
+        map_T_graph_nav_map_msg = self.matrix_to_tf(map_T_graph_nav_map, 'map', 'graph_nav_map')
+        self.tf_broadcaster.sendTransform(map_T_graph_nav_map_msg)
+
         for spot in self.spots:
             try:
-                spot_pivot_tf = self.tf_buffer.lookup_transform('map', f'{self.pivot_spot}/body', rclpy.time.Time())
-                spot_curr_tf = self.tf_buffer.lookup_transform('map', f'{spot}/body', rclpy.time.Time())
+                spot_pivot_tf = self.tf_buffer.lookup_transform('graph_nav_map', f'{self.pivot_spot}/body', rclpy.time.Time())
+                spot_curr_tf = self.tf_buffer.lookup_transform('graph_nav_map', f'{spot}/body', rclpy.time.Time())
                 spot_pivot_R = self.tf_to_matrix(spot_pivot_tf)
                 spot_curr_R = self.tf_to_matrix(spot_curr_tf)
             except Exception as e:
                 self.get_logger().info(f'Waiting for transforms for {spot}...')
                 return
-            
+
             # publish map to body transform with ICP correction and without ICP correction
             map_T_spot_icp = spot_curr_R @ self.icp_alignment_offset[self.pivot_spot]
             map_T_spot_msg = self.matrix_to_tf(map_T_spot_icp, 'map', f'{spot}/body')
@@ -142,7 +179,20 @@ class SpotGraphNavLocalization(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    spot_tf = SpotGraphNavLocalization()
+
+    # Create a temporary node to read launch parameters
+    param_node = rclpy.create_node('spot_graphnav_loc_param_reader')
+    param_node.declare_parameter('spots', ['spot', 'spot2'])
+    param_node.declare_parameter('pivot_spot', 'spot')
+    param_node.declare_parameter('graph_path', '~/spot_configs/map/demo')
+
+    spots = list(param_node.get_parameter('spots').get_parameter_value().string_array_value)
+    pivot_spot = param_node.get_parameter('pivot_spot').get_parameter_value().string_value
+    graph_path = param_node.get_parameter('graph_path').get_parameter_value().string_value
+
+    param_node.destroy_node()
+
+    spot_tf = SpotGraphNavLocalization(spots=spots, pivot_spot=pivot_spot, graph_path=graph_path)
     rclpy.spin(spot_tf)
     spot_tf.destroy_node()
     rclpy.shutdown()
